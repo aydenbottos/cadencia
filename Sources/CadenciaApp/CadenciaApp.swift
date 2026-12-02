@@ -43,6 +43,11 @@ public struct CadenciaApp: App {
                 .task {
                     await appState.bootstrap()
                 }
+                .onChange(of: appState.profile == nil) { _, isNil in
+                    if isNil {
+                        selectedTab = .studio
+                    }
+                }
         }
     }
 

@@ -14,7 +14,8 @@ public struct OnboardingVaultView: View {
     @State private var displayName = ""
     @State private var studyMode: StudyMode = .soloPilot
     @State private var selectedSerialId = "madrid_noir"
-    @State private var selectedTopics: Set<String> = ["Architecture & Cities", "Science & Neuroscience", "Food & History"]
+    @State private var selectedTopics: [String] = ["Architecture & Cities", "Science & Neuroscience", "Food & History"]
+    @State private var customTopicInput = ""
     @State private var apiKeyInput = ""
     @State private var hfTokenInput = ""
     @State private var keyVerifyStatus: String?
@@ -26,6 +27,12 @@ public struct OnboardingVaultView: View {
         "Film & Literature", "Technology & AI", "Nature & Oceans",
         "Music & Acoustics", "Economics & Society", "Travel & Geography",
     ]
+
+    private var customSelectedTopics: [String] {
+        selectedTopics.filter { topic in
+            !availableTopics.contains(where: { $0.caseInsensitiveCompare(topic) == .orderedSame })
+        }
+    }
 
     public var body: some View {
         ZStack {
@@ -191,16 +198,80 @@ public struct OnboardingVaultView: View {
                 .buttonStyle(.plain)
             }
 
-            VStack(alignment: .leading, spacing: 10) {
-                Text("NON-FICTION TOPICS (PICK 3+)")
-                    .font(CadenciaFont.mono(11, weight: .semibold))
-                    .foregroundStyle(CadenciaPalette.saffronGold)
+            VStack(alignment: .leading, spacing: 12) {
+                HStack {
+                    Text("NON-FICTION TOPICS")
+                        .font(CadenciaFont.mono(11, weight: .semibold))
+                        .foregroundStyle(CadenciaPalette.saffronGold)
+                    Spacer()
+                    Text("\(selectedTopics.count) SELECTED")
+                        .font(CadenciaFont.mono(10, weight: .bold))
+                        .foregroundStyle(CadenciaPalette.mutedSilver)
+                }
+                Text("Pick from suggestions or write your own custom topics—non-fiction passages will be written around them.")
+                    .font(.caption)
+                    .foregroundStyle(CadenciaPalette.mutedSilver)
+
+                HStack(spacing: 8) {
+                    TextField("Write custom topic (e.g. Formula 1, Ancient Rome)…", text: $customTopicInput)
+                        .textFieldStyle(.plain)
+                        .submitLabel(.done)
+                        .onSubmit { addCustomTopicsFromInput() }
+                        .font(.subheadline)
+                        .padding(12)
+                        .foregroundStyle(CadenciaPalette.ivoryText)
+                        .cadenciaGlassCard(cornerRadius: 14)
+
+                    Button {
+                        addCustomTopicsFromInput()
+                    } label: {
+                        Label("Add", systemImage: "plus")
+                            .font(.caption.weight(.bold))
+                            .foregroundStyle(CadenciaPalette.obsidian)
+                            .padding(.horizontal, 14)
+                            .padding(.vertical, 12)
+                            .background(CadenciaPalette.saffronGold, in: Capsule())
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(customTopicInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                    .opacity(customTopicInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? 0.45 : 1.0)
+                }
+
+                if !customSelectedTopics.isEmpty {
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text("YOUR CUSTOM TOPICS")
+                            .font(CadenciaFont.mono(10, weight: .semibold))
+                            .foregroundStyle(CadenciaPalette.terracotta)
+                        LazyVGrid(columns: [GridItem(.adaptive(minimum: 145), spacing: 10)], spacing: 10) {
+                            ForEach(customSelectedTopics, id: \.self) { topic in
+                                Button {
+                                    removeTopic(topic)
+                                } label: {
+                                    HStack(spacing: 6) {
+                                        Text(topic)
+                                            .font(.caption.weight(.semibold))
+                                            .lineLimit(1)
+                                        Spacer(minLength: 0)
+                                        Image(systemName: "xmark.circle.fill")
+                                            .font(.caption)
+                                    }
+                                    .foregroundStyle(CadenciaPalette.obsidian)
+                                    .frame(maxWidth: .infinity)
+                                    .padding(.vertical, 10)
+                                    .padding(.horizontal, 12)
+                                    .background(CadenciaPalette.saffronGold, in: Capsule())
+                                }
+                                .buttonStyle(.plain)
+                            }
+                        }
+                    }
+                }
+
                 LazyVGrid(columns: [GridItem(.adaptive(minimum: 145), spacing: 10)], spacing: 10) {
                     ForEach(availableTopics, id: \.self) { topic in
-                        let active = selectedTopics.contains(topic)
+                        let active = selectedTopics.contains(where: { $0.caseInsensitiveCompare(topic) == .orderedSame })
                         Button {
-                            HapticDirector.shared.playGlossTap()
-                            if active { selectedTopics.remove(topic) } else { selectedTopics.insert(topic) }
+                            togglePresetTopic(topic)
                         } label: {
                             Text(topic)
                                 .font(.caption.weight(.semibold))
@@ -232,9 +303,22 @@ public struct OnboardingVaultView: View {
             }
 
             VStack(alignment: .leading, spacing: 12) {
-                Text("OPENAI API KEY")
-                    .font(CadenciaFont.mono(11, weight: .semibold))
-                    .foregroundStyle(CadenciaPalette.saffronGold)
+                HStack {
+                    Text("OPENAI API KEY")
+                        .font(CadenciaFont.mono(11, weight: .semibold))
+                        .foregroundStyle(CadenciaPalette.saffronGold)
+                    Spacer()
+                    if appState.hasOpenAIKey {
+                        Text("✓ SAVED IN KEYCHAIN")
+                            .font(CadenciaFont.mono(10, weight: .bold))
+                            .foregroundStyle(CadenciaPalette.mediterraneanJade)
+                    }
+                }
+                if appState.hasOpenAIKey {
+                    Text("Your saved OpenAI key is already in Keychain. Leave blank to keep it, or paste a new key below to replace it.")
+                        .font(.caption)
+                        .foregroundStyle(CadenciaPalette.mediterraneanJade)
+                }
                 SecureField("sk-proj-...", text: $apiKeyInput)
                     .textFieldStyle(.plain)
                     .font(CadenciaFont.mono(14))
@@ -272,12 +356,22 @@ public struct OnboardingVaultView: View {
             .cadenciaGlassCard(cornerRadius: 22)
 
             VStack(alignment: .leading, spacing: 10) {
-                Text("HUGGING FACE READ TOKEN (FOR PHONON-40M-ES)")
-                    .font(CadenciaFont.mono(11, weight: .semibold))
-                    .foregroundStyle(CadenciaPalette.bioluminescentCobalt)
-                Text("Optional now (you can also set this in Settings). Accept gradium/phonon-40m-es on huggingface.co and enter your Read token (`hf_…`) to download native Spanish voices on-device.")
+                HStack {
+                    Text("HUGGING FACE READ TOKEN (FOR PHONON-40M-ES)")
+                        .font(CadenciaFont.mono(11, weight: .semibold))
+                        .foregroundStyle(CadenciaPalette.bioluminescentCobalt)
+                    Spacer()
+                    if appState.hasHuggingFaceToken {
+                        Text("✓ SAVED")
+                            .font(CadenciaFont.mono(10, weight: .bold))
+                            .foregroundStyle(CadenciaPalette.mediterraneanJade)
+                    }
+                }
+                Text(appState.hasHuggingFaceToken
+                     ? "Already stored in Keychain. Leave blank to keep your existing Hugging Face token."
+                     : "Optional now (you can also set this in Settings). Accept gradium/phonon-40m-es on huggingface.co and enter your Read token (`hf_…`) to download native Spanish voices on-device.")
                     .font(.caption)
-                    .foregroundStyle(CadenciaPalette.mutedSilver)
+                    .foregroundStyle(appState.hasHuggingFaceToken ? CadenciaPalette.mediterraneanJade : CadenciaPalette.mutedSilver)
                 SecureField("hf_... (Hugging Face Read Token)", text: $hfTokenInput)
                     .textFieldStyle(.plain)
                     .font(CadenciaFont.mono(14))
@@ -385,6 +479,9 @@ public struct OnboardingVaultView: View {
                 }
                 Button {
                     if step < 3 {
+                        if step == 1 {
+                            addCustomTopicsFromInput()
+                        }
                         HapticDirector.shared.playGlossTap()
                         withAnimation(.spring(response: 0.45)) { step += 1 }
                     } else {
@@ -431,7 +528,37 @@ public struct OnboardingVaultView: View {
         }
     }
 
+    private func addCustomTopicsFromInput() {
+        let entries = customTopicInput
+            .split(separator: ",")
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+        guard !entries.isEmpty else { return }
+        for entry in entries {
+            if !selectedTopics.contains(where: { $0.caseInsensitiveCompare(entry) == .orderedSame }) {
+                selectedTopics.append(entry)
+            }
+        }
+        customTopicInput = ""
+        HapticDirector.shared.playGlossTap()
+    }
+
+    private func togglePresetTopic(_ topic: String) {
+        HapticDirector.shared.playGlossTap()
+        if let idx = selectedTopics.firstIndex(where: { $0.caseInsensitiveCompare(topic) == .orderedSame }) {
+            selectedTopics.remove(at: idx)
+        } else {
+            selectedTopics.append(topic)
+        }
+    }
+
+    private func removeTopic(_ topic: String) {
+        HapticDirector.shared.playGlossTap()
+        selectedTopics.removeAll { $0.caseInsensitiveCompare(topic) == .orderedSame }
+    }
+
     private func completeOnboarding() async {
+        addCustomTopicsFromInput()
         isFinishing = true
         defer { isFinishing = false }
         do {
@@ -439,7 +566,7 @@ public struct OnboardingVaultView: View {
                 displayName: displayName,
                 studyMode: studyMode,
                 serialId: selectedSerialId,
-                nonfictionTopics: Array(selectedTopics),
+                nonfictionTopics: selectedTopics,
                 openAIKey: apiKeyInput,
                 huggingFaceToken: hfTokenInput
             )

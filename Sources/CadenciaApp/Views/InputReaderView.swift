@@ -51,21 +51,16 @@ public struct InputReaderView: View {
         }
     }
 
-    // MARK: - Loading / Contract Verification State
+    // MARK: - Loading State
 
     private var generatingStateView: some View {
         VStack(spacing: 22) {
             ResonanceOrbView(mode: .thinking, energy: 0.35)
                 .frame(width: 190, height: 190)
-            Text(controller.generationStatusText)
+            Text("Generating…")
                 .font(CadenciaFont.displaySerif(22, weight: .medium))
                 .foregroundStyle(CadenciaPalette.ivoryText)
                 .multilineTextAlignment(.center)
-            Text("Enforcing Closed Vocabulary · 3× Spaced New Items · Fresh Context · Load-Bearing Probes")
-                .font(CadenciaFont.mono(11))
-                .foregroundStyle(CadenciaPalette.mutedSilver)
-                .multilineTextAlignment(.center)
-                .padding(.horizontal, 36)
 
             if let onCancelAndExit {
                 Button {
@@ -235,9 +230,7 @@ public struct InputReaderView: View {
                     // Passage masthead
                     VStack(alignment: .leading, spacing: 6) {
                         HStack {
-                            Text(passage.isReserveFallback
-                                 ? (passage.isBootstrap ? "BOOTSTRAP · RESERVE" : "RESERVE PASSAGE")
-                                 : (passage.format == .serialEpisode ? "SERIAL EPISODE" : (passage.isBootstrap ? "BOOTSTRAP" : "NON-FICTION")))
+                            Text(passage.format == .serialEpisode ? "SERIAL EPISODE" : (passage.isBootstrap ? "BOOTSTRAP" : "NON-FICTION"))
                                 .font(CadenciaFont.mono(10, weight: .bold))
                                 .tracking(2)
                                 .foregroundStyle(CadenciaPalette.saffronGold)

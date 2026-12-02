@@ -24,9 +24,19 @@ public struct HardwareSettingsView: View {
 
     @State private var selectedMode: StudyMode = .soloPilot
     @State private var selectedSerialId: String = "madrid_noir"
-    @State private var topicsText: String = ""
+    @State private var topicsList: [String] = []
+    @State private var customTopicInput: String = ""
     @State private var isParametersFrozen: Bool = false
     @State private var saveToast: String?
+    @State private var showResetDataAlert: Bool = false
+    @State private var isResettingData: Bool = false
+    @State private var resetErrorMessage: String?
+
+    private let suggestedTopics = [
+        "Architecture & Cities", "Science & Neuroscience", "Food & History",
+        "Film & Literature", "Technology & AI", "Nature & Oceans",
+        "Music & Acoustics", "Economics & Society", "Travel & Geography",
+    ]
 
     public init(appState: AppState) {
         self.appState = appState
@@ -42,6 +52,7 @@ public struct HardwareSettingsView: View {
                 hardwareBenchmarkCard
                 protocolParametersCard
                 profileStudyModeCard
+                dataResetCard
             }
             .padding(.horizontal, 18)
             .padding(.top, 16)
@@ -51,9 +62,17 @@ public struct HardwareSettingsView: View {
             if let p = appState.profile {
                 selectedMode = p.studyMode
                 selectedSerialId = p.selectedSerialId
-                topicsText = p.nonfictionTopics.joined(separator: ", ")
+                topicsList = p.nonfictionTopics
                 isParametersFrozen = p.parameters.isFrozen
             }
+        }
+        .alert("Reset All Data?", isPresented: $showResetDataAlert) {
+            Button("Reset Everything", role: .destructive) {
+                Task { await performResetAllData() }
+            }
+            Button("Cancel", role: .cancel) {}
+        } message: {
+            Text("This permanently wipes your profile, all 4,500 item half-lives, session history, passages, weekly audits, and evidence logs back to a fresh start. Your saved API keys and downloaded on-device models are kept.")
         }
     }
 
@@ -671,32 +690,98 @@ public struct HardwareSettingsView: View {
             .pickerStyle(.menu)
             .tint(CadenciaPalette.terracotta)
 
-            VStack(alignment: .leading, spacing: 6) {
-                Text("Non-Fiction Interest Topics (comma-separated)")
-                    .font(CadenciaFont.uiCaption(11))
-                    .foregroundStyle(CadenciaPalette.mutedSilver)
-                TextField("Architecture, Science, History, Food", text: $topicsText)
-                    .textFieldStyle(.plain)
-                    .font(CadenciaFont.uiCaption(13))
-                    .foregroundStyle(CadenciaPalette.ivoryText)
-                    .padding(10)
-                    .background(Color.black.opacity(0.32), in: RoundedRectangle(cornerRadius: 10))
+            VStack(alignment: .leading, spacing: 10) {
+                HStack {
+                    Text("Non-Fiction Interest Topics")
+                        .font(CadenciaFont.uiCaption(11, weight: .semibold))
+                        .foregroundStyle(CadenciaPalette.saffronGold)
+                    Spacer()
+                    Text("\(topicsList.count) active")
+                        .font(CadenciaFont.mono(10))
+                        .foregroundStyle(CadenciaPalette.mutedSilver)
+                }
+
+                if !topicsList.isEmpty {
+                    LazyVGrid(columns: [GridItem(.adaptive(minimum: 135), spacing: 8)], spacing: 8) {
+                        ForEach(topicsList, id: \.self) { topic in
+                            Button {
+                                removeTopicAndSave(topic)
+                            } label: {
+                                HStack(spacing: 6) {
+                                    Text(topic)
+                                        .font(CadenciaFont.uiCaption(12, weight: .semibold))
+                                        .lineLimit(1)
+                                    Spacer(minLength: 0)
+                                    Image(systemName: "xmark.circle.fill")
+                                        .font(.caption)
+                                }
+                                .foregroundStyle(CadenciaPalette.obsidian)
+                                .frame(maxWidth: .infinity)
+                                .padding(.vertical, 8)
+                                .padding(.horizontal, 11)
+                                .background(CadenciaPalette.saffronGold, in: Capsule())
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+                }
+
+                HStack(spacing: 8) {
+                    TextField("Write any custom topic (e.g. Formula 1, Robotics)…", text: $customTopicInput)
+                        .textFieldStyle(.plain)
+                        .submitLabel(.done)
+                        .onSubmit { addCustomTopicsAndSave() }
+                        .font(CadenciaFont.uiCaption(13))
+                        .foregroundStyle(CadenciaPalette.ivoryText)
+                        .padding(10)
+                        .background(Color.black.opacity(0.32), in: RoundedRectangle(cornerRadius: 10))
+                        .overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(Color.white.opacity(0.14)))
+
+                    Button {
+                        addCustomTopicsAndSave()
+                    } label: {
+                        Label("Add", systemImage: "plus")
+                            .font(CadenciaFont.uiCaption(12, weight: .bold))
+                            .foregroundStyle(CadenciaPalette.obsidian)
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 10)
+                            .background(CadenciaPalette.saffronGold, in: Capsule())
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(customTopicInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                    .opacity(customTopicInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? 0.45 : 1.0)
+                }
+
+                let unusedSuggestions = suggestedTopics.filter { s in
+                    !topicsList.contains(where: { $0.caseInsensitiveCompare(s) == .orderedSame })
+                }
+                if !unusedSuggestions.isEmpty {
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack(spacing: 6) {
+                            ForEach(unusedSuggestions, id: \.self) { topic in
+                                Button {
+                                    addSingleTopicAndSave(topic)
+                                } label: {
+                                    HStack(spacing: 4) {
+                                        Image(systemName: "plus")
+                                            .font(.caption2)
+                                        Text(topic)
+                                            .font(CadenciaFont.uiCaption(11, weight: .medium))
+                                    }
+                                    .foregroundStyle(CadenciaPalette.mutedSilver)
+                                    .padding(.horizontal, 10)
+                                    .padding(.vertical, 6)
+                                    .background(Color.white.opacity(0.07), in: Capsule())
+                                }
+                                .buttonStyle(.plain)
+                            }
+                        }
+                    }
+                }
             }
 
             Button {
-                guard var prof = appState.profile else { return }
-                prof.studyMode = selectedMode
-                prof.selectedSerialId = selectedSerialId
-                prof.nonfictionTopics = topicsText
-                    .split(separator: ",")
-                    .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
-                    .filter { !$0.isEmpty }
-                appState.profile = prof
-                Task {
-                    try? await appState.database.saveProfile(prof)
-                    saveToast = "Preferences saved to local SQLite."
-                }
-                HapticDirector.shared.playStrongSuccess()
+                saveStudyPreferences()
             } label: {
                 Text("Save Study Preferences")
                     .font(CadenciaFont.uiCaption(13, weight: .bold))
@@ -714,5 +799,113 @@ public struct HardwareSettingsView: View {
         }
         .padding(18)
         .cadenciaGlassCard(cornerRadius: 24)
+    }
+
+    // MARK: - 7. Data & Reset
+
+    private var dataResetCard: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            Label("Data & Reset", systemImage: "arrow.counterclockwise.circle.fill")
+                .font(CadenciaFont.uiTitle(16, weight: .bold))
+                .foregroundStyle(CadenciaPalette.crimsonAlert)
+
+            Text("Reset your learner profile, all 4,500 item memory records, session history, passages, weekly audits, and evidence logs back to a fresh start. Your saved API keys and downloaded on-device Core ML models remain intact.")
+                .font(CadenciaFont.uiCaption(12))
+                .foregroundStyle(CadenciaPalette.mutedSilver)
+                .lineSpacing(3)
+
+            Button {
+                HapticDirector.shared.playGlossTap()
+                showResetDataAlert = true
+            } label: {
+                HStack(spacing: 8) {
+                    if isResettingData {
+                        ProgressView().tint(CadenciaPalette.ivoryText)
+                    } else {
+                        Image(systemName: "trash.fill")
+                    }
+                    Text(isResettingData ? "Resetting Data…" : "Reset All Data")
+                        .font(CadenciaFont.uiCaption(14, weight: .bold))
+                }
+                .foregroundStyle(CadenciaPalette.ivoryText)
+                .frame(maxWidth: .infinity)
+                .padding(.vertical, 13)
+                .background(CadenciaPalette.crimsonAlert.opacity(0.88), in: Capsule())
+            }
+            .buttonStyle(.plain)
+            .disabled(isResettingData)
+
+            if let err = resetErrorMessage {
+                Text(err)
+                    .font(CadenciaFont.mono(11))
+                    .foregroundStyle(CadenciaPalette.crimsonAlert)
+            }
+        }
+        .padding(18)
+        .cadenciaGlassCard(cornerRadius: 24, tint: CadenciaPalette.crimsonAlert)
+    }
+
+    // MARK: - Helpers
+
+    private func appendCustomTopicInputToList() {
+        let entries = customTopicInput
+            .split(separator: ",")
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+        for entry in entries {
+            if !topicsList.contains(where: { $0.caseInsensitiveCompare(entry) == .orderedSame }) {
+                topicsList.append(entry)
+            }
+        }
+        customTopicInput = ""
+    }
+
+    private func addCustomTopicsAndSave() {
+        let before = topicsList.count
+        appendCustomTopicInputToList()
+        guard topicsList.count != before else { return }
+        persistProfilePreferences(toastMessage: "Custom topic added and saved.")
+    }
+
+    private func addSingleTopicAndSave(_ topic: String) {
+        guard !topicsList.contains(where: { $0.caseInsensitiveCompare(topic) == .orderedSame }) else { return }
+        topicsList.append(topic)
+        persistProfilePreferences(toastMessage: "Topic added and saved.")
+    }
+
+    private func removeTopicAndSave(_ topic: String) {
+        topicsList.removeAll { $0.caseInsensitiveCompare(topic) == .orderedSame }
+        persistProfilePreferences(toastMessage: "Topics updated.")
+    }
+
+    private func saveStudyPreferences() {
+        appendCustomTopicInputToList()
+        persistProfilePreferences(toastMessage: "Preferences saved to local SQLite.")
+    }
+
+    private func persistProfilePreferences(toastMessage: String) {
+        guard var prof = appState.profile else { return }
+        prof.studyMode = selectedMode
+        prof.selectedSerialId = selectedSerialId
+        prof.nonfictionTopics = topicsList
+        appState.profile = prof
+        Task {
+            try? await appState.database.saveProfile(prof)
+            saveToast = toastMessage
+        }
+        HapticDirector.shared.playStrongSuccess()
+    }
+
+    private func performResetAllData() async {
+        isResettingData = true
+        resetErrorMessage = nil
+        defer { isResettingData = false }
+        do {
+            try await appState.resetAllUserData()
+            HapticDirector.shared.playStatePromotion()
+        } catch {
+            resetErrorMessage = "Reset failed: \(error.localizedDescription)"
+            HapticDirector.shared.playFailure()
+        }
     }
 }

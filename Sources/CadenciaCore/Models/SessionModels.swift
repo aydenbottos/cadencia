@@ -517,7 +517,6 @@ public struct GeneratedPassage: Identifiable, Codable, Sendable {
     public let isBootstrap: Bool
     public let rewriteAttempts: Int
     public let generatorCallsUsed: Int
-    public let isReserveFallback: Bool
     public let dueListWasReduced: Bool
     public let scheduledWordShare: Double
     public let flaggedForNativeAudit: Bool
@@ -547,7 +546,6 @@ public struct GeneratedPassage: Identifiable, Codable, Sendable {
         isBootstrap: Bool,
         rewriteAttempts: Int,
         generatorCallsUsed: Int? = nil,
-        isReserveFallback: Bool = false,
         dueListWasReduced: Bool,
         scheduledWordShare: Double,
         flaggedForNativeAudit: Bool,
@@ -576,7 +574,6 @@ public struct GeneratedPassage: Identifiable, Codable, Sendable {
         self.isBootstrap = isBootstrap
         self.rewriteAttempts = rewriteAttempts
         self.generatorCallsUsed = generatorCallsUsed ?? (rewriteAttempts + 1)
-        self.isReserveFallback = isReserveFallback
         self.dueListWasReduced = dueListWasReduced
         self.scheduledWordShare = scheduledWordShare
         self.flaggedForNativeAudit = flaggedForNativeAudit
@@ -608,7 +605,6 @@ public struct GeneratedPassage: Identifiable, Codable, Sendable {
         self.isBootstrap = try c.decode(Bool.self, forKey: .isBootstrap)
         self.rewriteAttempts = try c.decode(Int.self, forKey: .rewriteAttempts)
         self.generatorCallsUsed = (try? c.decode(Int.self, forKey: .generatorCallsUsed)) ?? (self.rewriteAttempts + 1)
-        self.isReserveFallback = (try? c.decode(Bool.self, forKey: .isReserveFallback)) ?? false
         self.dueListWasReduced = try c.decode(Bool.self, forKey: .dueListWasReduced)
         self.scheduledWordShare = try c.decode(Double.self, forKey: .scheduledWordShare)
         self.flaggedForNativeAudit = try c.decode(Bool.self, forKey: .flaggedForNativeAudit)

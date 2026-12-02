@@ -108,6 +108,29 @@ public final class SessionController {
         )
         self.isWritingDay = scheduler.isWritingSession(sessionNumber: profile.currentSessionNumber)
         self.currentWPMOverride = WeeklyPlanSpec.forWeek(profile.currentWeek).paceWPM
+
+        // Skip Warm-Up cleanly on Session 1 (no prior items yet) without ever flashing the Warm-Up screen;
+        // on Session 2+, hydrate Warm-Up items synchronously so frame 1 displays Warm-Up cleanly.
+        if profile.currentSessionNumber <= 1 {
+            self.warmupItems = []
+            self.currentBlock = .input1
+            self.isGeneratingPassage = true
+            self.generationStatusText = "Generating…"
+        } else {
+            let warm = scheduler.selectWarmupItems(
+                allItems: appState.allSyllabusItems,
+                records: appState.learnerRecords,
+                currentSession: profile.currentSessionNumber
+            )
+            self.warmupItems = warm
+            if warm.isEmpty {
+                self.currentBlock = .input1
+                self.isGeneratingPassage = true
+                self.generationStatusText = "Generating…"
+            } else {
+                self.currentBlock = .warmup
+            }
+        }
     }
 
     /// Starts the session inside a tracked, cancellable task so tapping X during drafting cancels cleanly.
@@ -151,20 +174,13 @@ public final class SessionController {
 
         startPrecisionTimer()
 
-        let scheduler = SessionScheduler(parameters: profile.parameters)
-        let warm = scheduler.selectWarmupItems(
-            allItems: appState.allSyllabusItems,
-            records: appState.learnerRecords,
-            currentSession: profile.currentSessionNumber
-        )
-        self.warmupItems = warm
-        if warm.isEmpty {
-            // Very first session (Session 1): no previous items to warm up -> go straight to Input 1!
-            await transitionToBlock(.input1)
+        if warmupItems.isEmpty {
+            // Session 1 (or no prior items): already positioned on .input1 with zero Warm-Up flash
+            await loadOrGeneratePassage(for: .input1)
         } else {
             currentBlock = .warmup
             blockElapsedSeconds = 0
-            // Start generating Passage #1 in background while the learner does 3-min Warm-Up!
+            // Pre-generate Input I passages ahead in background while the learner completes Warm-Up
             prefetchNextPassage(for: .input1)
         }
     }
@@ -291,16 +307,11 @@ public final class SessionController {
         }
 
         isGeneratingPassage = true
-        generationStatusText = "Running feasibility check & scheduling items…"
+        generationStatusText = "Generating…"
         defer { isGeneratingPassage = false }
 
         do {
-            let passage = try await generateSingleVerifiedPassage(for: block) { [weak self] status in
-                Task { @MainActor in
-                    guard let self, !self.isCancelledSession else { return }
-                    self.generationStatusText = status
-                }
-            }
+            let passage = try await generateSingleVerifiedPassage(for: block, onProgress: nil)
             guard !Task.isCancelled && !isCancelledSession else { return }
             await presentPassage(passage)
             topUpPrefetchQueue(for: block)
@@ -373,7 +384,7 @@ public final class SessionController {
             sessionSentenceCountsByItemId: sessionSentenceCountsByItemId
         )
 
-        let (passage, report) = try await appState.terraClient.generateVerifiedPassage(
+        let (passage, _) = try await appState.terraClient.generateVerifiedPassage(
             plan: plan,
             verifier: verifier,
             priorContextByItem: priorContext,
@@ -381,23 +392,9 @@ public final class SessionController {
             onProgress: onProgress
         )
 
-        // Revised Protocol Step 6 (p. 8): log generation failure whenever a pre-verified reserve passage is served!
-        if passage.isReserveFallback {
-            let reasons = report.violations.map(\.ruleName).joined(separator: "; ")
-            try? await appState.database.appendEvidence(EvidenceEvent(
-                learnerId: profile.learnerId,
-                sessionId: sessionId,
-                sessionNumber: profile.currentSessionNumber,
-                passageId: passage.id,
-                eventType: .passageFallbackServed,
-                numericValue: Double(passage.generatorCallsUsed),
-                payloadJSON: "{\"callsUsed\":\(passage.generatorCallsUsed),\"violations\":\(jsonEscaped(reasons))}"
-            ))
-        }
-
         passageCounterInSession += 1
         try await appState.database.savePassage(passage, learnerId: profile.learnerId)
-        if passage.format == .serialEpisode && !passage.isReserveFallback {
+        if passage.format == .serialEpisode {
             try await appState.database.updateSerialProgress(
                 learnerId: profile.learnerId,
                 serialId: serial.id,
@@ -1182,6 +1179,7 @@ public final class SessionController {
             }
         }
 
+        appState.updateLearnerRecordInMemory(updated)
         try? await appState.database.upsertLearnerItem(updated)
         try? await appState.database.appendEvidence(EvidenceEvent(
             learnerId: profile.learnerId,

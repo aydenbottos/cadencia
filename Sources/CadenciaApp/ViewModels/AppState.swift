@@ -382,6 +382,27 @@ public final class AppState {
         try await refreshLearnerData()
     }
 
+    public func updateLearnerRecordInMemory(_ record: LearnerItemRecord) {
+        learnerRecords[record.itemId] = record
+    }
+
+    /// Resets all learner data (profile, 4,500-item half-lives, passages, sessions, weekly audits,
+    /// and append-only evidence logs) back to a clean seed state while preserving saved Keychain
+    /// API keys and downloaded on-device Core ML models.
+    public func resetAllUserData() async throws {
+        activeSessionController?.cancelSession()
+        activeSessionController = nil
+        await audioPlayer.stopPlayback()
+        try await database.resetAllData()
+        self.profile = nil
+        self.learnerRecords = [:]
+        self.sessions = []
+        self.audits = []
+        self.telemetry = nil
+        self.constellationStars = []
+        self.errorBanner = nil
+    }
+
     public func refreshLearnerData() async throws {
         guard let profile else { return }
         async let recsTask = database.loadLearnerItems(learnerId: profile.learnerId)

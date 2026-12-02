@@ -1363,7 +1363,7 @@ private struct Stage0BenchTestSheet: View {
                     let (passage, rep) = try await appState.terraClient.generateVerifiedPassage(
                         plan: plan, verifier: verifier, priorContextByItem: [:]
                     )
-                    if !passage.isReserveFallback && rep.passed && passage.generatorCallsUsed <= 3 {
+                    if rep.passed && passage.generatorCallsUsed <= 3 {
                         passed += 1
                         totalPassed += 1
                     }

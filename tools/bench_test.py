@@ -442,12 +442,11 @@ def simulate_state_plan(bank: SeedBank, hour: int, idx: int) -> Tuple[List[Dict]
 def run_one_passage(client, bank: SeedBank, hour: int, idx: int) -> Dict:
     due_items, new_items, allowed, is_bootstrap = simulate_state_plan(bank, hour, idx)
     feedback = ""
-    prev_sig = None
     last_metrics = {"total_words": 0.0, "closed_compliance": 0.0, "scheduled_share": 0.0}
 
-    # Exact max-3-generator-call pipeline (Protocol pp. 7–8)
+    # Max-3-generator-call pipeline at xhigh effort always; auto-accept on 3rd attempt
     for call_num in (1, 2, 3):
-        effort = "low" if (call_num == 1 and is_bootstrap) else ("medium" if call_num <= 2 else "high")
+        effort = "xhigh"
         due_str = ", ".join(f"{it['item_id']}:{it['spanish']}" for it in due_items)
         new_str = ", ".join(f"{it['item_id']}:{it['spanish']} ({it['english_gloss']})" for it in new_items)
         allowed_sample = ", ".join(sorted(list(allowed))[:500])
@@ -498,13 +497,8 @@ def run_one_passage(client, bank: SeedBank, hour: int, idx: int) -> Dict:
             passage, due_items, new_items, allowed, bank, is_bootstrap
         )
         last_metrics = metrics
-        if passed:
-            return {"hour": hour, "passed": True, "calls": call_num, **metrics}
-
-        sig = "|".join(sorted(violations))
-        if call_num == 2 and prev_sig == sig:
-            break  # Step 6 early exit on repeated violation!
-        prev_sig = sig
+        if passed or call_num == 3:
+            return {"hour": hour, "passed": passed, "auto_accepted": (call_num == 3 and not passed), "calls": call_num, **metrics}
 
         if call_num == 1:
             feedback = "STEP 4 TARGETED REPAIR — Rewrite ONLY offending sentences:\n" + "\n".join(f"- {v}" for v in violations)
@@ -513,7 +507,7 @@ def run_one_passage(client, bank: SeedBank, hour: int, idx: int) -> Dict:
                 due_items = due_items[: max(1, int(len(due_items) * 0.75))]
             feedback = "STEP 5 HIGH-EFFORT REGENERATION — Fix all violations:\n" + "\n".join(f"- {v}" for v in violations)
 
-    return {"hour": hour, "passed": False, "calls": 3, **last_metrics}
+    return {"hour": hour, "passed": False, "auto_accepted": True, "calls": 3, **last_metrics}
 
 
 def main() -> None:

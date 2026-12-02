@@ -32,6 +32,7 @@ private let SQLITE_TRANSIENT = unsafeBitCast(-1, to: sqlite3_destructor_type.sel
 public actor CadenciaDatabase {
     private nonisolated(unsafe) var db: OpaquePointer?
     public let dbURL: URL
+    private let seedURL: URL?
 
     public init(databaseURL: URL? = nil, seedURL: URL? = nil) throws {
         let fm = FileManager.default
@@ -49,6 +50,7 @@ public actor CadenciaDatabase {
         let resolvedSeedURL = seedURL
             ?? Bundle.module.url(forResource: "cadencia_seed", withExtension: "sqlite")
             ?? Bundle.main.url(forResource: "cadencia_seed", withExtension: "sqlite")
+        self.seedURL = resolvedSeedURL
 
         if !fm.fileExists(atPath: resolvedDBURL.path) {
             guard let seed = resolvedSeedURL, fm.fileExists(atPath: seed.path) else {
@@ -73,6 +75,44 @@ public actor CadenciaDatabase {
         if let db {
             sqlite3_close(db)
         }
+    }
+
+    /// Completely wipes all learner profiles, memory records, sessions, passages, audits, and
+    /// append-only evidence logs by replacing the SQLite database file from the pristine bundled
+    /// `cadencia_seed.sqlite` and re-bootstrapping all schema tables & append-only triggers.
+    public func resetAllData() throws {
+        let fm = FileManager.default
+        let resolvedSeed = self.seedURL
+            ?? Bundle.module.url(forResource: "cadencia_seed", withExtension: "sqlite")
+            ?? Bundle.main.url(forResource: "cadencia_seed", withExtension: "sqlite")
+        guard let seed = resolvedSeed, fm.fileExists(atPath: seed.path) else {
+            throw DatabaseError.seedMissing
+        }
+
+        if let existing = db {
+            sqlite3_close(existing)
+            db = nil
+        }
+
+        for suffix in ["", "-wal", "-shm"] {
+            let path = dbURL.path + suffix
+            if fm.fileExists(atPath: path) {
+                try fm.removeItem(atPath: path)
+            }
+        }
+
+        try fm.createDirectory(at: dbURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try fm.copyItem(at: seed, to: dbURL)
+
+        var handle: OpaquePointer?
+        let flags = SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE | SQLITE_OPEN_FULLMUTEX
+        if sqlite3_open_v2(dbURL.path, &handle, flags, nil) != SQLITE_OK {
+            let msg = handle.map { String(cString: sqlite3_errmsg($0)) } ?? "unknown"
+            throw DatabaseError.openFailed(msg)
+        }
+        self.db = handle
+
+        try Self.bootstrapSchema(db: handle!)
     }
 
     // MARK: - Schema & Append-Only Triggers

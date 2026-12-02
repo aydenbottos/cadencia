@@ -191,23 +191,19 @@ public actor GPT61TerraClient {
             userInput: "Verify connection for Cadencia Spanish immersion.",
             schemaName: "connection_ping",
             jsonSchema: schema,
-            effort: .none
+            effort: .xhigh
         )
         return parsed.greeting
     }
 
-    // MARK: - 1. Contract-Enforced Passage Generation (6-Step, Max-3-Generator-Call Pipeline, Protocol pp. 7–8)
+    // MARK: - 1. Contract-Enforced Passage Generation (Max 3 xhigh Generator Calls, Auto-Accept on Attempt 3)
 
-    /// Executes the exact revised 6-step checking & generation pipeline (at most 3 generator calls per passage):
-    ///  1. Zero-cost Feasibility Check: 3*new + due <= 23% of target length (splits excess to queue for next passage).
-    ///  2. Call 1: Generate at standard effort.
-    ///  3. Check by deterministic script (Stage A) FIRST, then second model (Stage B) only once Stage A passes.
-    ///  4. Call 2 (Repair): Send exact violations & offending sentence indices; rewrite ONLY offending sentences.
-    ///     If Call 2 fails with the exact same violation signature as Call 1 -> skip straight to Step 6!
-    ///  5. Call 3 (High-Effort Regen): Regenerate once at `.high` effort. Cut due list by 25% ONLY if it is
-    ///     non-empty AND the failure was overcrowding (cut items return to the queue).
-    ///  6. Fall back: If Call 3 fails (or repeated violation), serve a pre-verified reserve passage and return
-    ///     the failure report so the caller logs `passageFallbackServed`.
+    /// Executes the contract-bound passage generation pipeline at `.xhigh` reasoning effort (at most 3 calls):
+    ///  1. Zero-cost Feasibility Check: 3*new + due <= 23% of target length (skipped for Bootstrap kits).
+    ///  2. Call 1 (`.xhigh`): Generate passage -> check Stage A script -> check Stage B model.
+    ///  3. Call 2 (`.xhigh`): Targeted repair rewriting only offending sentences -> check Stage A -> Stage B.
+    ///  4. Call 3 (`.xhigh`): Regenerate once (trimming due list by 25% only if non-empty & overcrowded) and
+    ///     auto-accept the generated passage directly (zero reserve passages).
     public func generateVerifiedPassage(
         plan initialPlan: PassagePlan,
         verifier: ContractVerifier,
@@ -231,13 +227,13 @@ public actor GPT61TerraClient {
         }
 
         var dueWasReduced = false
-        var callsUsed = 0
-        var lastReport: VerificationReport?
-        var lastSignature: String?
-        var lastDraft: RawPassageDraft?
 
-        // Helper: runs Step 3 (Stage A script -> Stage B model only if Stage A passes)
-        func evaluateDraft(_ draft: RawPassageDraft, plan: PassagePlan) async throws -> (sentences: [PassageSentence], fullText: String, report: VerificationReport) {
+        // Helper: evaluates Stage A script, and optionally Stage B second-model check
+        func evaluateDraft(
+            _ draft: RawPassageDraft,
+            plan: PassagePlan,
+            runStageB: Bool
+        ) async throws -> (sentences: [PassageSentence], fullText: String, report: VerificationReport) {
             let fullText = draft.sentences.map(\.spanish).joined(separator: " ")
             let passageSentences = draft.sentences.enumerated().map { idx, s in
                 PassageSentence(
@@ -259,12 +255,11 @@ public actor GPT61TerraClient {
                 glossedTransparentCognates: glossedCognates,
                 priorSessionSentenceCountsByItemId: priorSessionSentenceCountsByItemId
             )
-            if !report.passed {
+            if !report.passed || !runStageB {
                 return (passageSentences, fullText, report)
             }
 
             // Stage B: Second model checks Rules 5 & 6 + naturalness ONLY once Stage A passes
-            onProgress?("Verifying probes & grammar (Stage B)…")
             let stageB = try await verifyStageB(
                 fullText: fullText,
                 probes: draft.probes,
@@ -296,15 +291,14 @@ public actor GPT61TerraClient {
             return (passageSentences, fullText, report)
         }
 
-        // Step 2 (Call 1): Generate at standard effort
-        callsUsed = 1
-        onProgress?("Drafting passage (call 1/3)…")
+        // Attempt 1 (xhigh)
+        onProgress?("Generating…")
         let draft1 = try await draftPassageOnce(
             plan: currentPlan,
             repairContext: nil,
-            effort: currentPlan.isBootstrap ? .low : .medium
+            effort: .xhigh
         )
-        let eval1 = try await evaluateDraft(draft1, plan: currentPlan)
+        let eval1 = try await evaluateDraft(draft1, plan: currentPlan, runStageB: true)
         if eval1.report.passed {
             let passage = buildGeneratedPassage(
                 draft: draft1,
@@ -313,19 +307,14 @@ public actor GPT61TerraClient {
                 plan: currentPlan,
                 report: eval1.report,
                 verifier: verifier,
-                generatorCallsUsed: callsUsed,
+                generatorCallsUsed: 1,
                 dueWasReduced: dueWasReduced
             )
             return (passage, eval1.report)
         }
-        lastReport = eval1.report
-        lastSignature = eval1.report.violationSignature
-        lastDraft = draft1
 
-        // Step 4 (Call 2): Targeted Repair — rewrite ONLY the offending sentences
-        callsUsed = 2
-        let ruleHint2 = eval1.report.violations.prefix(2).map(\.ruleName).joined(separator: ", ")
-        onProgress?("Repairing offending sentences (call 2/3): \(ruleHint2)…")
+        // Attempt 2 (xhigh targeted sentence repair)
+        onProgress?("Generating…")
         let repairPrompt = formatViolationsForTargetedRepair(
             report: eval1.report,
             previousSentences: eval1.sentences
@@ -333,9 +322,9 @@ public actor GPT61TerraClient {
         let draft2 = try await draftPassageOnce(
             plan: currentPlan,
             repairContext: repairPrompt,
-            effort: .medium
+            effort: .xhigh
         )
-        let eval2 = try await evaluateDraft(draft2, plan: currentPlan)
+        let eval2 = try await evaluateDraft(draft2, plan: currentPlan, runStageB: true)
         if eval2.report.passed {
             let passage = buildGeneratedPassage(
                 draft: draft2,
@@ -344,71 +333,40 @@ public actor GPT61TerraClient {
                 plan: currentPlan,
                 report: eval2.report,
                 verifier: verifier,
-                generatorCallsUsed: callsUsed,
+                generatorCallsUsed: 2,
                 dueWasReduced: dueWasReduced
             )
             return (passage, eval2.report)
         }
 
-        let sig2 = eval2.report.violationSignature
-        lastReport = eval2.report
-        lastDraft = draft2
-
-        // Step 6 Early Exit: "The same violation twice in a row skips straight to this step."
-        if let prevSig = lastSignature, !prevSig.isEmpty, sig2 == prevSig {
-            onProgress?("Repeated violation — serving pre-verified reserve passage…")
-            let reserve = ReservePassageBank.selectReserve(
-                for: currentPlan,
-                lemmatizer: verifier.lemmatizer,
-                generatorCallsUsed: callsUsed
-            )
-            return (reserve, eval2.report)
-        }
-
-        // Step 5 (Call 3): Regenerate once at HIGH effort.
-        // Cut due list by 25% ONLY if it is non-empty AND the failure was overcrowding!
+        // Attempt 3 (xhigh regeneration — auto-accepted directly, zero reserve content!)
         if !currentPlan.dueItems.isEmpty && eval2.report.isOvercrowdingFailure {
             let reducedCount = max(1, Int((Double(currentPlan.dueItems.count) * 0.75).rounded(.down)))
             let reducedDue = Array(currentPlan.dueItems.prefix(reducedCount))
             currentPlan = Self.withUpdatedLists(currentPlan, newItems: currentPlan.newItems, dueItems: reducedDue)
             dueWasReduced = true
-            onProgress?("Overcrowded — trimming due list 25% & regenerating at high effort (call 3/3)…")
-        } else {
-            onProgress?("Regenerating once at high effort (call 3/3)…")
         }
 
-        callsUsed = 3
+        onProgress?("Generating…")
         let regenGuidance = formatViolationsForFullRegen(report: eval2.report)
         let draft3 = try await draftPassageOnce(
             plan: currentPlan,
             repairContext: regenGuidance,
-            effort: .high
+            effort: .xhigh
         )
-        let eval3 = try await evaluateDraft(draft3, plan: currentPlan)
-        if eval3.report.passed {
-            let passage = buildGeneratedPassage(
-                draft: draft3,
-                sentences: eval3.sentences,
-                fullText: eval3.fullText,
-                plan: currentPlan,
-                report: eval3.report,
-                verifier: verifier,
-                generatorCallsUsed: callsUsed,
-                dueWasReduced: dueWasReduced
-            )
-            return (passage, eval3.report)
-        }
-        lastReport = eval3.report
-        _ = lastDraft
-
-        // Step 6: Third call failed -> serve pre-verified reserve passage & return failure report for logging!
-        onProgress?("Serving pre-verified reserve passage…")
-        let reserve = ReservePassageBank.selectReserve(
-            for: currentPlan,
-            lemmatizer: verifier.lemmatizer,
-            generatorCallsUsed: callsUsed
+        // Compute local Stage A stats and auto-accept the 3rd attempt immediately!
+        let eval3 = try await evaluateDraft(draft3, plan: currentPlan, runStageB: false)
+        let passage3 = buildGeneratedPassage(
+            draft: draft3,
+            sentences: eval3.sentences,
+            fullText: eval3.fullText,
+            plan: currentPlan,
+            report: eval3.report,
+            verifier: verifier,
+            generatorCallsUsed: 3,
+            dueWasReduced: dueWasReduced
         )
-        return (reserve, lastReport ?? eval3.report)
+        return (passage3, eval3.report)
     }
 
     private static func withUpdatedLists(
@@ -767,7 +725,7 @@ public actor GPT61TerraClient {
             userInput: input,
             schemaName: "stage_b_verifier",
             jsonSchema: schema,
-            effort: .low
+            effort: .xhigh
         )
         return verdict
     }
@@ -915,13 +873,12 @@ public actor GPT61TerraClient {
             "additionalProperties": false,
         ]
 
-        // Low reasoning effort for crisp real-time conversational latency
         let (resp, _): (SpeakingPartnerResponse, TerraTokenUsage) = try await callStructuredJSON(
             instructions: instructions,
             userInput: userInput,
             schemaName: "speaking_partner_turn",
             jsonSchema: schema,
-            effort: .low
+            effort: .xhigh
         )
         return resp
     }
@@ -979,7 +936,7 @@ public actor GPT61TerraClient {
             userInput: "PROMPT: \(promptEs)\nTARGET ITEMS: \(targetMap)\nGRAMMAR:\n\(gramMap)\n\nLEARNER TEXT:\n\(learnerText)",
             schemaName: "writing_recast_eval",
             jsonSchema: schema,
-            effort: .low
+            effort: .xhigh
         )
 
         let words = learnerText.split { $0.isWhitespace || $0.isNewline }.count
@@ -1033,7 +990,7 @@ public actor GPT61TerraClient {
             userInput: lines,
             schemaName: "meaning_audit_grades",
             jsonSchema: schema,
-            effort: .low
+            effort: .xhigh
         )
         return Dictionary(uniqueKeysWithValues: batch.grades.map { ($0.itemId, ($0.correct, $0.note)) })
     }
@@ -1045,7 +1002,7 @@ public actor GPT61TerraClient {
         userInput: String,
         schemaName: String,
         jsonSchema: [String: Any],
-        effort: TerraReasoningEffort
+        effort: TerraReasoningEffort = .xhigh
     ) async throws -> (T, TerraTokenUsage) {
         let apiKey = try resolveAPIKey()
 
@@ -1067,18 +1024,16 @@ public actor GPT61TerraClient {
                 ]
             ],
         ]
-        if effort != .none {
-            payload["reasoning"] = ["effort": effort.rawValue]
-        } else {
-            payload["reasoning"] = ["effort": "none"]
-        }
+        // Always enforce xhigh reasoning effort on gpt-6.1-terra
+        _ = effort
+        payload["reasoning"] = ["effort": TerraReasoningEffort.xhigh.rawValue]
 
         let bodyData = try JSONSerialization.data(withJSONObject: payload)
         var request = URLRequest(url: Self.responsesURL)
         request.httpMethod = "POST"
         request.setValue("Bearer \(apiKey)", forHTTPHeaderField: "Authorization")
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        request.timeoutInterval = 120
+        request.timeoutInterval = 300
         request.httpBody = bodyData
 
         // Retry transient 429/5xx with exponential backoff
@@ -1285,7 +1240,6 @@ public actor GPT61TerraClient {
             isBootstrap: plan.isBootstrap,
             rewriteAttempts: max(0, generatorCallsUsed - 1),
             generatorCallsUsed: generatorCallsUsed,
-            isReserveFallback: false,
             dueListWasReduced: dueWasReduced,
             scheduledWordShare: report.scheduledWordShare,
             flaggedForNativeAudit: flaggedAudit,

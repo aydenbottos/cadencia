@@ -536,30 +536,95 @@ final class CadenciaCoreTests: XCTestCase {
         XCTAssertEqual(BootstrapKitLibrary.expandTokenToCandidateItemSets(normalizedSurface: "al", lemmatizerLemma: "al").count, 2)
         XCTAssertEqual(BootstrapKitLibrary.expandTokenToCandidateItemSets(normalizedSurface: "del", lemmatizerLemma: "del").count, 2)
 
-        // Verify Step 6 Reserve Passages (including all 8 Session 1 Kit reserves) contain ZERO hold-out leaks
-        let holdoutSet = Set(holdoutItems.map { $0.spanish.lowercased() })
-        for kitNum in 1...8 {
-            let kit = BootstrapKitLibrary.resolveSession1Kit(kitNumber: kitNum, allItems: activeItems)!
-            let resPlan = PassagePlan(
-                passageId: "res_kit_\(kitNum)", sessionNumber: 1, passageIndexInSession: kitNum - 1,
-                blockType: .input1, isBootstrap: true, isAudioFirst: false, targetWPM: 75,
-                format: .bootstrapMicroStory, topicOrEpisodeTitle: "Kit \(kitNum)",
-                storySummarySoFar: "", dueItems: [], newItems: kit.items, grammarPatterns: [],
-                allowedKnownLemmas: kit.items.map(\.spanish), holdoutBannedLemmas: Array(holdoutSet),
-                voice: .celia, accent: .castilian, priorContextWordsByItem: [:],
-                bootstrapKitNumber: kitNum, bootstrapPatternDescription: kit.spec.pattern,
-                bootstrapCastNames: BootstrapKitLibrary.fixedCastDisplayNames
-            )
-            let reserve = ReservePassageBank.selectReserve(for: resPlan, lemmatizer: lemmatizer, generatorCallsUsed: 3)
-            XCTAssertTrue(reserve.isReserveFallback)
-            XCTAssertEqual(reserve.generatorCallsUsed, 3)
-            XCTAssertFalse(reserve.probes.isEmpty)
-            XCTAssertTrue(reserve.probes.allSatisfy { $0.isPictureMatch && ($0.targetSentenceSpanish?.isEmpty == false) })
-            let toks = lemmatizer.analyze(reserve.fullText)
-            let leaks = toks.filter { holdoutSet.contains($0.lemma.lowercased()) }.map(\.surface)
-            XCTAssertTrue(leaks.isEmpty, "Reserve Kit \(kitNum) leaked hold-out words: \(leaks)")
+        XCTAssertEqual(PhononComputeMode.fastCPU.rawValue, "cpu")
+    }
+
+    // MARK: - 10. Reset All Data (Clean Seed Re-bootstrap) & Custom Non-Fiction Topics
+
+    func testResetAllDataAndCustomNonfictionTopics() async throws {
+        let tmpURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("cadencia_reset_test_\(UUID().uuidString).sqlite")
+        defer {
+            for suffix in ["", "-wal", "-shm"] {
+                try? FileManager.default.removeItem(atPath: tmpURL.path + suffix)
+            }
         }
 
-        XCTAssertEqual(PhononComputeMode.fastCPU.rawValue, "cpu")
+        let db = try CadenciaDatabase(databaseURL: tmpURL)
+        let activeItems = try await db.loadAllSyllabusItems(includeHoldout: false)
+        let holdoutItems = try await db.loadHoldoutItems()
+        let genres = try await db.loadSerialGenres()
+
+        let customTopics = ["Formula 1 Aerodynamics", "Japanese Joinery"]
+        let profile = LearnerProfile(
+            learnerId: "reset_tester",
+            codedGroupLabel: "SOLO-9999",
+            displayName: "Ayden",
+            studyMode: .soloPilot,
+            selectedSerialId: genres.first!.id,
+            nonfictionTopics: customTopics,
+            currentSessionNumber: 6,
+            totalLoggedSeconds: 18000,
+            medianReadingWPM: 120,
+            parameters: .protocolDefaults,
+            createdAt: Date()
+        )
+        try await db.saveProfile(profile)
+        try await db.initializeLearnerItems(
+            learnerId: profile.learnerId,
+            items: activeItems,
+            parameters: profile.parameters,
+            holdBackTenPercentForSoloPilot: false
+        )
+        try await db.appendEvidence(EvidenceEvent(
+            learnerId: profile.learnerId,
+            eventType: .sessionStarted,
+            payloadJSON: "{\"session\":6}"
+        ))
+
+        let loadedBefore = try await db.loadActiveProfile()
+        XCTAssertEqual(loadedBefore?.nonfictionTopics, customTopics)
+
+        // Verify custom non-fiction topics flow directly into SessionScheduler non-fiction plans
+        let records = try await db.loadLearnerItems(learnerId: profile.learnerId)
+        let scheduler = SessionScheduler(parameters: .protocolDefaults)
+        let nfPlan = scheduler.planNextPassage(
+            profile: profile,
+            blockType: .input1,
+            passageIndexInSession: 1, // odd index -> non-fiction brief
+            newItemsRemainingInSession: 10,
+            allItems: activeItems,
+            holdoutItems: holdoutItems,
+            records: records,
+            priorContextByItem: [:],
+            serialGenre: genres.first!,
+            serialEpisodeNumber: 2,
+            storySummarySoFar: ""
+        )
+        XCTAssertEqual(nfPlan.format, .nonfictionBrief)
+        XCTAssertTrue(customTopics.contains(nfPlan.topicOrEpisodeTitle), "Expected custom topic, got \(nfPlan.topicOrEpisodeTitle)")
+
+        // Reset all data despite strict BEFORE DELETE/UPDATE triggers on evidence_events
+        try await db.resetAllData()
+
+        let profileAfter = try await db.loadActiveProfile()
+        XCTAssertNil(profileAfter, "Profile must be nil after resetAllData()")
+
+        let eventsAfter = try await db.loadEvidenceEvents(learnerId: profile.learnerId)
+        XCTAssertTrue(eventsAfter.isEmpty, "Evidence logs must be empty after resetAllData()")
+
+        let itemsAfter = try await db.loadAllSyllabusItems(includeHoldout: false)
+        XCTAssertEqual(itemsAfter.count, 4500, "Pristine 4,500 active syllabus items must remain after reset")
+        let holdoutAfter = try await db.loadHoldoutItems()
+        XCTAssertEqual(holdoutAfter.count, 400, "Pristine 400 holdout items must remain after reset")
+
+        // Verify append-only triggers are re-armed after resetAllData()
+        try await db.appendEvidence(EvidenceEvent(
+            learnerId: "fresh_learner",
+            eventType: .sessionStarted,
+            payloadJSON: "{\"fresh\":true}"
+        ))
+        let blockedAfterReset = await db.attemptForbiddenEvidenceMutationForTest()
+        XCTAssertTrue(blockedAfterReset, "Append-only trigger must remain active after resetAllData()")
     }
 }
