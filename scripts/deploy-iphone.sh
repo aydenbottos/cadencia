@@ -49,7 +49,33 @@ if [ ! -f "$IPA_PATH" ]; then
 fi
 
 echo "=== Signing & installing $IPA_PATH onto iPhone 18 Pro Max via xtool ==="
-xtool install "$IPA_PATH"
+INSTALL_LOG="$(mktemp)"
+trap 'rm -f "$INSTALL_LOG"' EXIT
+
+MAX_ATTEMPTS=3
+for attempt in $(seq 1 "$MAX_ATTEMPTS"); do
+  : > "$INSTALL_LOG"
+  set +e
+  xtool install "$IPA_PATH" 2>&1 | tee "$INSTALL_LOG"
+  rc="${PIPESTATUS[0]}"
+  set -e
+
+  if [ "$rc" -eq 0 ]; then
+    break
+  fi
+
+  if grep -qi "There are no current IOS devices on this team matching the provided device IDs" "$INSTALL_LOG" \
+     && [ "$attempt" -lt "$MAX_ATTEMPTS" ]; then
+    wait_secs=$((attempt * 5))
+    echo ""
+    echo "Apple Developer Services is still propagating the newly registered device (transient 409)."
+    echo "Retrying install in ${wait_secs}s (attempt $((attempt + 1))/$MAX_ATTEMPTS)..."
+    sleep "$wait_secs"
+    continue
+  fi
+
+  exit "$rc"
+done
 
 echo ""
 echo "Installed Cadencia! On first launch with a free Apple account:"

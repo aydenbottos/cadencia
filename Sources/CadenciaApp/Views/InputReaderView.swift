@@ -22,9 +22,14 @@ public struct InputReaderView: View {
                 VStack(spacing: 0) {
                     if passage.isAudioFirst && !controller.audioFirstTextRevealed {
                         audioFirstTheater(passage)
+                            .id(passage.id)
                     } else {
                         syncedTextReader(passage)
+                            .id(passage.id)
                     }
+                }
+                .onChange(of: controller.currentPassage?.id) { _, _ in
+                    revealedBootstrapLineIds.removeAll()
                 }
             } else {
                 VStack(spacing: 16) {

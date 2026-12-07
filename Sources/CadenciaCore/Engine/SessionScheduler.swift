@@ -390,6 +390,46 @@ public struct SessionScheduler: Sendable {
         return (keptNew, keptDue, true)
     }
 
+    /// Produces a non-mutating copy of `records` projecting provisional outcomes for unread/in-flight
+    /// passages scheduled earlier in the same session. This lets concurrent look-ahead prefetches:
+    ///  1. Treat earlier Bootstrap kits' new items as met (`allowedKnownLemmas`) so Stage A passes on Call 1.
+    ///  2. Avoid duplicating the same `newItems` or `dueItems` across parallel prefetched passages.
+    public static func projectRecordsForLookahead(
+        baseRecords: [String: LearnerItemRecord],
+        learnerId: String,
+        currentSessionNumber: Int,
+        pendingPassages: [(newItemIds: [String], dueItemIds: [String])],
+        now: Date = Date()
+    ) -> [String: LearnerItemRecord] {
+        var projected = baseRecords
+        for pending in pendingPassages {
+            for id in pending.newItemIds {
+                var rec = projected[id] ?? LearnerItemRecord(
+                    learnerId: learnerId,
+                    itemId: id,
+                    halfLifeDays: 1.0
+                )
+                if rec.meetingsCount == 0 {
+                    rec.meetingsCount = 1
+                    rec.firstMeetingSession = rec.firstMeetingSession ?? currentSessionNumber
+                    rec.lastMeetingSession = currentSessionNumber
+                    rec.lastMeetingAt = now
+                    if rec.state == .new { rec.state = .learning }
+                    projected[id] = rec
+                }
+            }
+            for id in pending.dueItemIds {
+                if var rec = projected[id], rec.meetingsCount > 0 {
+                    rec.lastMeetingSession = currentSessionNumber
+                    rec.lastMeetingAt = now
+                    rec.needsExtraMeetingThisSession = false
+                    projected[id] = rec
+                }
+            }
+        }
+        return projected
+    }
+
     /// Selects under-practiced lemmas from the top-2,000 productive coverage target (< 2 correct uses)
     /// so the Speaking Partner steers Output 2 conversations toward them (PDF p. 9).
     public func selectProductiveSteeringTargets(

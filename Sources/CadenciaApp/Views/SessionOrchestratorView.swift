@@ -121,7 +121,7 @@ public struct SessionOrchestratorView: View {
                     Spacer(minLength: 4)
                     Text(formattedClock(controller.blockElapsedSeconds) + " / " + formattedClock(controller.currentBlock.durationSeconds))
                         .font(CadenciaFont.mono(11, weight: .semibold))
-                        .foregroundStyle(CadenciaPalette.saffronGold)
+                        .foregroundStyle(controller.isClockPaused ? CadenciaPalette.mutedSilver : CadenciaPalette.saffronGold)
                 }
                 .padding(.horizontal, 14)
                 .padding(.vertical, 9)

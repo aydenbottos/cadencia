@@ -627,4 +627,95 @@ final class CadenciaCoreTests: XCTestCase {
         let blockedAfterReset = await db.attemptForbiddenEvidenceMutationForTest()
         XCTAssertTrue(blockedAfterReset, "Append-only trigger must remain active after resetAllData()")
     }
+
+    // MARK: - 11. Parallel Look-Ahead Prefetch Record Projection
+
+    func testLookaheadRecordProjectionForParallelPrefetch() async throws {
+        let tmpURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("cadencia_prefetch_test_\(UUID().uuidString).sqlite")
+        defer {
+            for suffix in ["", "-wal", "-shm"] {
+                try? FileManager.default.removeItem(atPath: tmpURL.path + suffix)
+            }
+        }
+
+        let db = try CadenciaDatabase(databaseURL: tmpURL)
+        let activeItems = try await db.loadAllSyllabusItems(includeHoldout: false)
+        let holdoutItems = try await db.loadHoldoutItems()
+        let genres = try await db.loadSerialGenres()
+        let analytics = ResearchAnalyticsEngine()
+        let scheduler = SessionScheduler(parameters: .protocolDefaults)
+        let now = Date()
+
+        // 1. Session 1 Bootstrap: Kits 1, 2, 3 planned concurrently accumulate allowedKnownLemmas without mutating baseRecords
+        let (h0Profile, h0Records) = analytics.buildSimulatedLearnerState(atHour: 0, allItems: activeItems)
+        let kit1 = scheduler.planNextPassage(
+            profile: h0Profile, blockType: .input1, passageIndexInSession: 0,
+            newItemsRemainingInSession: 60, allItems: activeItems, holdoutItems: holdoutItems,
+            records: h0Records, priorContextByItem: [:], serialGenre: genres.first!,
+            serialEpisodeNumber: 0, storySummarySoFar: "", now: now
+        )
+        let projBeforeKit2 = SessionScheduler.projectRecordsForLookahead(
+            baseRecords: h0Records, learnerId: h0Profile.learnerId, currentSessionNumber: 1,
+            pendingPassages: [(kit1.newItems.map(\.id), kit1.dueItems.map(\.id))], now: now
+        )
+        let kit2 = scheduler.planNextPassage(
+            profile: h0Profile, blockType: .input1, passageIndexInSession: 1,
+            newItemsRemainingInSession: 60 - kit1.newItems.count, allItems: activeItems, holdoutItems: holdoutItems,
+            records: projBeforeKit2, priorContextByItem: [:], serialGenre: genres.first!,
+            serialEpisodeNumber: 0, storySummarySoFar: "", now: now
+        )
+        let projBeforeKit3 = SessionScheduler.projectRecordsForLookahead(
+            baseRecords: h0Records, learnerId: h0Profile.learnerId, currentSessionNumber: 1,
+            pendingPassages: [
+                (kit1.newItems.map(\.id), kit1.dueItems.map(\.id)),
+                (kit2.newItems.map(\.id), kit2.dueItems.map(\.id)),
+            ],
+            now: now
+        )
+        let kit3 = scheduler.planNextPassage(
+            profile: h0Profile, blockType: .input1, passageIndexInSession: 2,
+            newItemsRemainingInSession: 60 - kit1.newItems.count - kit2.newItems.count,
+            allItems: activeItems, holdoutItems: holdoutItems,
+            records: projBeforeKit3, priorContextByItem: [:], serialGenre: genres.first!,
+            serialEpisodeNumber: 0, storySummarySoFar: "", now: now
+        )
+
+        XCTAssertEqual(h0Records.values.filter { $0.meetingsCount > 0 }.count, 0, "Base records must stay unmutated")
+        XCTAssertTrue(kit2.allowedKnownLemmas.contains("ser"), "Prefetched Kit 2 must include Kit 1's met lemmas")
+        XCTAssertTrue(kit2.allowedKnownLemmas.contains("un"), "Prefetched Kit 2 must include 'un' mapped from 'uno'")
+        XCTAssertTrue(kit3.allowedKnownLemmas.contains("doctor"), "Prefetched Kit 3 must include Kit 1 lemmas")
+        XCTAssertGreaterThan(kit2.allowedKnownLemmas.count, kit1.allowedKnownLemmas.count)
+        XCTAssertGreaterThan(kit3.allowedKnownLemmas.count, kit2.allowedKnownLemmas.count)
+
+        // 2. Full Session (Hour 10): parallel prefetched passages pick disjoint newItems and dueItems
+        let (h10Profile, h10Records) = analytics.buildSimulatedLearnerState(atHour: 10, allItems: activeItems)
+        let p1 = scheduler.planNextPassage(
+            profile: h10Profile, blockType: .input1, passageIndexInSession: 0,
+            newItemsRemainingInSession: 30, allItems: activeItems, holdoutItems: holdoutItems,
+            records: h10Records, priorContextByItem: [:], serialGenre: genres.first!,
+            serialEpisodeNumber: 3, storySummarySoFar: "", now: now
+        )
+        let projAfterP1 = SessionScheduler.projectRecordsForLookahead(
+            baseRecords: h10Records, learnerId: h10Profile.learnerId,
+            currentSessionNumber: h10Profile.currentSessionNumber,
+            pendingPassages: [(p1.newItems.map(\.id), p1.dueItems.map(\.id))], now: now
+        )
+        let p2 = scheduler.planNextPassage(
+            profile: h10Profile, blockType: .input1, passageIndexInSession: 1,
+            newItemsRemainingInSession: max(0, 30 - p1.newItems.count),
+            allItems: activeItems, holdoutItems: holdoutItems,
+            records: projAfterP1, priorContextByItem: [:], serialGenre: genres.first!,
+            serialEpisodeNumber: 4, storySummarySoFar: "", now: now
+        )
+        XCTAssertFalse(p1.newItems.isEmpty)
+        XCTAssertTrue(
+            Set(p1.newItems.map(\.id)).isDisjoint(with: Set(p2.newItems.map(\.id))),
+            "Prefetched passage 2 must not duplicate passage 1's new items"
+        )
+        XCTAssertTrue(
+            Set(p1.dueItems.map(\.id)).isDisjoint(with: Set(p2.dueItems.map(\.id))),
+            "Prefetched passage 2 must not duplicate passage 1's due items"
+        )
+    }
 }

@@ -25,6 +25,14 @@ public final class SessionController {
     public var totalInputSeconds: TimeInterval = 0
     public var totalOutputSeconds: TimeInterval = 0
     public var isTimerPaused: Bool = false
+    /// True while waiting on GPT-6.1 Terra generation/evaluation rather than active learning.
+    public var isWaitingOnGeneration: Bool {
+        isGeneratingPassage || isEvaluatingVoice || isEvaluatingWriting
+    }
+    /// True whenever the session timer is halted (manual pause OR waiting on generation).
+    public var isClockPaused: Bool {
+        isTimerPaused || isWaitingOnGeneration
+    }
     private var timerTask: Task<Void, Never>?
 
     // Scheduler budget
@@ -85,15 +93,41 @@ public final class SessionController {
     public var completedSummary: SessionSummary?
     public var errorMessage: String?
 
+    private struct PreparedPassage: Sendable {
+        let passageIndex: Int
+        let blockType: SessionBlockType
+        let passage: GeneratedPassage
+        let audioClip: SynthesizedAudioClip?
+    }
+
+    private struct InFlightPrefetch {
+        let id: UUID
+        let passageIndex: Int
+        let blockType: SessionBlockType
+        let plannedNewItemIds: [String]
+        let plannedDueItemIds: [String]
+        let isSerialEpisode: Bool
+        let task: Task<PreparedPassage, Error>
+    }
+
+    private static let maxConcurrentPrefetches = 3
+
     private var passageCounterInSession: Int = 0
+    private var currentPassageCommitted: Bool = false
+    private var isAdvancingPassage: Bool = false
+    private var cachedSerialEpisode: Int = 0
+    private var cachedSerialSummary: String = ""
+    private var readyPrefetches: [PreparedPassage] = []
+    private var inFlightPrefetches: [InFlightPrefetch] = []
     private var introducedItemIdsThisSession: [String] = []
     /// Tracks weak-success updates per item in this session (Revised Protocol p. 6: cap at 3/session).
     private var weakSuccessCountsThisSession: [String: Int] = [:]
     /// Tracks distinct bootstrap sentences each new item appeared in during this session (Rule 2 Bootstrap).
     private var sessionSentenceCountsByItemId: [String: Int] = [:]
     private var activeBlockTask: Task<Void, Never>?
+    private var audioPlaybackTask: Task<Void, Never>?
     private var playbackHighlightTask: Task<Void, Never>?
-    private var prefetchTask: Task<Void, Never>?
+    private var playbackGeneration: Int = 0
     private var recentPassageSummaries: [String] = []
     private var isCancelledSession: Bool = false
 
@@ -146,13 +180,14 @@ public final class SessionController {
         isCancelledSession = true
         activeBlockTask?.cancel()
         activeBlockTask = nil
-        prefetchTask?.cancel()
-        prefetchTask = nil
-        prefetchedPassageQueue.removeAll()
+        discardAllPrefetches()
         timerTask?.cancel()
         timerTask = nil
+        audioPlaybackTask?.cancel()
+        audioPlaybackTask = nil
         playbackHighlightTask?.cancel()
         playbackHighlightTask = nil
+        playbackGeneration += 1
         isGeneratingPassage = false
         isPlayingAudio = false
         orbMode = .idle
@@ -163,6 +198,14 @@ public final class SessionController {
     public func beginSession() async {
         await appState.ensureLinguisticResourcesLoaded()
         guard !Task.isCancelled && !isCancelledSession else { return }
+
+        // Hydrate serial continuity state once from SQLite so parallel look-ahead planning is synchronous
+        let serial = activeSerialGenre()
+        if let prog = try? await appState.database.loadSerialProgress(learnerId: profile.learnerId, serialId: serial.id) {
+            cachedSerialEpisode = prog.episode
+            cachedSerialSummary = prog.summary
+        }
+
         // Log immutable sessionStarted event
         try? await appState.database.appendEvidence(EvidenceEvent(
             learnerId: profile.learnerId,
@@ -175,13 +218,14 @@ public final class SessionController {
         startPrecisionTimer()
 
         if warmupItems.isEmpty {
-            // Session 1 (or no prior items): already positioned on .input1 with zero Warm-Up flash
+            // Session 1 (or no prior items): already positioned on .input1 with zero Warm-Up flash.
+            // Start look-ahead prefetching alongside Passage 1 so Passages 2 & 3 are ready when the user taps Next!
             await loadOrGeneratePassage(for: .input1)
         } else {
             currentBlock = .warmup
             blockElapsedSeconds = 0
-            // Pre-generate Input I passages ahead in background while the learner completes Warm-Up
-            prefetchNextPassage(for: .input1)
+            // Pre-generate Input I passages ahead in parallel while the learner completes Warm-Up
+            topUpPrefetchQueue(for: .input1)
         }
     }
 
@@ -190,7 +234,7 @@ public final class SessionController {
         timerTask = Task { [weak self] in
             while !Task.isCancelled {
                 try? await Task.sleep(nanoseconds: 1_000_000_000)
-                guard let self, !self.isTimerPaused, self.currentBlock != .closing else { continue }
+                guard let self, !self.isClockPaused, self.currentBlock != .closing else { continue }
                 self.blockElapsedSeconds += 1
                 if self.currentBlock.isInputBlock {
                     self.totalInputSeconds += 1
@@ -211,8 +255,13 @@ public final class SessionController {
         case .warmup:
             break
         case .input1, .input2:
+            discardPrefetches(notMatching: next)
             await loadOrGeneratePassage(for: next)
         case .output1:
+            isGeneratingPassage = false
+            // Discard any unshown Input 1 prefetches and start pre-warming Input 2 during the speaking retell
+            discardPrefetches(notMatching: .input2)
+            topUpPrefetchQueue(for: .input2, targetAhead: 2)
             orbMode = .idle
             speakingTurns.removeAll()
             let lastTitle = currentPassage?.titleEs ?? "la historia"
@@ -228,6 +277,8 @@ public final class SessionController {
                 accent: .castilian
             )
         case .output2:
+            isGeneratingPassage = false
+            discardAllPrefetches()
             orbMode = .idle
             if isWritingDay {
                 writingDraftText = ""
@@ -258,8 +309,9 @@ public final class SessionController {
                 )
             }
         case .closing:
+            isGeneratingPassage = false
             timerTask?.cancel()
-            prefetchTask?.cancel()
+            discardAllPrefetches()
         }
     }
 
@@ -299,116 +351,273 @@ public final class SessionController {
         audioFirstTextRevealed = false
         highlightedWordIndex = -1
 
-        if let readyIdx = prefetchedPassageQueue.firstIndex(where: { $0.blockType == block }) {
-            let ready = prefetchedPassageQueue.remove(at: readyIdx)
-            await presentPassage(ready)
+        let expectedIndex = passageCounterInSession
+
+        // 1. Instant path: next sequential passage (+ pre-synthesized audio) is already ready!
+        if let ready = consumeReadyPrefetch(passageIndex: expectedIndex, block: block) {
+            isGeneratingPassage = false
+            await presentPassage(ready.passage, passageIndex: expectedIndex, preSynthesizedAudio: ready.audioClip)
             topUpPrefetchQueue(for: block)
             return
         }
 
+        // 2. Join an already-running in-flight prefetch instead of cancelling/restarting from 0%!
         isGeneratingPassage = true
         generationStatusText = "Generating…"
-        defer { isGeneratingPassage = false }
+
+        let slot = existingInFlightPrefetch(passageIndex: expectedIndex, block: block)
+            ?? spawnPrefetchSlot(passageIndex: expectedIndex, block: block)
+        // Also kick off remaining look-ahead slots in parallel without cancelling `slot`
+        topUpPrefetchQueue(for: block)
 
         do {
-            let passage = try await generateSingleVerifiedPassage(for: block, onProgress: nil)
-            guard !Task.isCancelled && !isCancelledSession else { return }
-            await presentPassage(passage)
+            let prepared = try await slot.task.value
+            guard !Task.isCancelled && !isCancelledSession && currentBlock == block else {
+                isGeneratingPassage = false
+                return
+            }
+            _ = consumeReadyPrefetch(passageIndex: expectedIndex, block: block)
+            isGeneratingPassage = false
+            await presentPassage(prepared.passage, passageIndex: expectedIndex, preSynthesizedAudio: prepared.audioClip)
             topUpPrefetchQueue(for: block)
         } catch {
+            isGeneratingPassage = false
             guard !Task.isCancelled && !isCancelledSession else { return }
             errorMessage = error.localizedDescription
         }
     }
 
-    private func prefetchNextPassage(for block: SessionBlockType) {
-        topUpPrefetchQueue(for: block)
-    }
-
-    /// Generates up to 2 passages ahead of the learner in the background so retries never stall a session (Protocol p. 8).
-    private func topUpPrefetchQueue(for block: SessionBlockType, targetAhead: Int = 2) {
-        let alreadyQueued = prefetchedPassageQueue.filter { $0.blockType == block }.count
-        guard alreadyQueued < targetAhead else { return }
-        prefetchTask?.cancel()
-        prefetchTask = Task { [weak self] in
-            guard let self else { return }
-            while !Task.isCancelled && !self.isCancelledSession {
-                let queuedCount = await MainActor.run {
-                    self.prefetchedPassageQueue.filter { $0.blockType == block }.count
-                }
-                if queuedCount >= targetAhead { break }
-                guard let next = try? await self.generateSingleVerifiedPassage(for: block, onProgress: nil) else {
-                    break
-                }
-                if Task.isCancelled || self.isCancelledSession { break }
-                await MainActor.run {
-                    self.prefetchedPassageQueue.append(next)
-                }
+    /// Keeps up to `targetAhead` sequential passages (+ Phonon audio) buffered ahead of
+    /// `passageCounterInSession` in parallel, NEVER cancelling already-running slots for the same block.
+    private func topUpPrefetchQueue(for block: SessionBlockType, targetAhead: Int = 3) {
+        guard !isCancelledSession, appState.hasOpenAIKey else { return }
+        let startIdx = passageCounterInSession
+        let endIdx = startIdx + max(1, targetAhead)
+        for idx in startIdx..<endIdx {
+            if inFlightPrefetches.count >= Self.maxConcurrentPrefetches { break }
+            let isReady = readyPrefetches.contains { $0.passageIndex == idx && $0.blockType == block }
+            let isInFlight = inFlightPrefetches.contains { $0.passageIndex == idx && $0.blockType == block }
+            if !isReady && !isInFlight {
+                _ = spawnPrefetchSlot(passageIndex: idx, block: block)
             }
         }
     }
 
-    private func generateSingleVerifiedPassage(
-        for block: SessionBlockType,
-        onProgress: (@Sendable (String) -> Void)?
-    ) async throws -> GeneratedPassage {
-        let scheduler = SessionScheduler(parameters: profile.parameters)
-        let verifier = ContractVerifier(lemmatizer: appState.lemmatizer, parameters: profile.parameters)
-        let serial = appState.currentSerialGenre ?? SerialGenre(
+    private func existingInFlightPrefetch(passageIndex: Int, block: SessionBlockType) -> InFlightPrefetch? {
+        inFlightPrefetches.first { $0.passageIndex == passageIndex && $0.blockType == block }
+    }
+
+    private func consumeReadyPrefetch(passageIndex: Int, block: SessionBlockType) -> PreparedPassage? {
+        guard let idx = readyPrefetches.firstIndex(where: { $0.passageIndex == passageIndex && $0.blockType == block }) else {
+            return nil
+        }
+        let item = readyPrefetches.remove(at: idx)
+        syncPublishedPrefetchQueue()
+        return item
+    }
+
+    private func discardPrefetches(notMatching block: SessionBlockType) {
+        let toCancel = inFlightPrefetches.filter { $0.blockType != block }
+        for slot in toCancel { slot.task.cancel() }
+        inFlightPrefetches.removeAll { $0.blockType != block }
+        readyPrefetches.removeAll { $0.blockType != block }
+        syncPublishedPrefetchQueue()
+    }
+
+    private func discardAllPrefetches() {
+        for slot in inFlightPrefetches { slot.task.cancel() }
+        inFlightPrefetches.removeAll()
+        readyPrefetches.removeAll()
+        syncPublishedPrefetchQueue()
+    }
+
+    private func syncPublishedPrefetchQueue() {
+        prefetchedPassageQueue = readyPrefetches.map(\.passage)
+    }
+
+    private func activeSerialGenre() -> SerialGenre {
+        appState.currentSerialGenre ?? SerialGenre(
             id: "madrid_noir", titleEs: "La Sombra del Retiro", titleEn: "The Shadow of Retiro",
             tagline: "", setting: "Madrid", premise: "", accentPalette: "", protagonist: "Clara"
         )
-        let serialProg = try await appState.database.loadSerialProgress(learnerId: profile.learnerId, serialId: serial.id)
-        let queuedNewCount = prefetchedPassageQueue.reduce(0) { $0 + $1.newItemIds.count }
-        let remainingNew = max(0, targetNewItemsTotal - newItemsIntroducedCount - queuedNewCount)
+    }
 
-        // Load prior neighbor contexts for all currently due candidate items (Rule 4)
-        let dueIds = appState.learnerRecords.values.filter { $0.meetingsCount > 0 }.map(\.itemId)
-        let priorContext = try await appState.database.loadPriorContextContentLemmas(
+    private func spawnPrefetchSlot(passageIndex: Int, block: SessionBlockType) -> InFlightPrefetch {
+        let now = Date()
+        let serial = activeSerialGenre()
+        let scheduler = SessionScheduler(parameters: profile.parameters)
+
+        // Project unread currentPassage + earlier prefetched/in-flight slots (< passageIndex)
+        var pending: [(newItemIds: [String], dueItemIds: [String])] = []
+        var reservedNewIds: Set<String> = []
+        if let cur = currentPassage, !currentPassageCommitted {
+            pending.append((cur.newItemIds, cur.dueItemIds))
+            for id in cur.newItemIds where (appState.learnerRecords[id]?.meetingsCount ?? 0) == 0 {
+                reservedNewIds.insert(id)
+            }
+        }
+        for ready in readyPrefetches where ready.blockType == block && ready.passageIndex < passageIndex {
+            pending.append((ready.passage.newItemIds, ready.passage.dueItemIds))
+            for id in ready.passage.newItemIds where (appState.learnerRecords[id]?.meetingsCount ?? 0) == 0 {
+                reservedNewIds.insert(id)
+            }
+        }
+        for slot in inFlightPrefetches where slot.blockType == block && slot.passageIndex < passageIndex {
+            pending.append((slot.plannedNewItemIds, slot.plannedDueItemIds))
+            for id in slot.plannedNewItemIds where (appState.learnerRecords[id]?.meetingsCount ?? 0) == 0 {
+                reservedNewIds.insert(id)
+            }
+        }
+
+        let projectedRecords = SessionScheduler.projectRecordsForLookahead(
+            baseRecords: appState.learnerRecords,
             learnerId: profile.learnerId,
-            itemIds: Array(dueIds.prefix(400))
+            currentSessionNumber: profile.currentSessionNumber,
+            pendingPassages: pending,
+            now: now
         )
+        let remainingNew = max(0, targetNewItemsTotal - newItemsIntroducedCount - reservedNewIds.count)
 
-        let plan = scheduler.planNextPassage(
+        // Serial episode continuity for Full Sessions (5+): non-fiction runs fully in parallel,
+        // while consecutive serial episodes chain onto the immediately preceding serial summary.
+        let isBootstrap = profile.isBootstrapSession && profile.studyMode != .stage1CapacityTest
+        let isSerialEpisode = !isBootstrap && (passageIndex % 2 == 0)
+        let priorReadySerials = readyPrefetches
+            .filter { $0.blockType == block && $0.passageIndex < passageIndex && $0.passage.format == .serialEpisode }
+            .sorted { $0.passageIndex < $1.passageIndex }
+        let priorInFlightSerials = inFlightPrefetches
+            .filter { $0.blockType == block && $0.passageIndex < passageIndex && $0.isSerialEpisode }
+            .sorted { $0.passageIndex < $1.passageIndex }
+        let serialEpNumber = cachedSerialEpisode + priorReadySerials.count + priorInFlightSerials.count
+        let initialSummary = priorReadySerials.last?.passage.episodeSummaryForNext ?? cachedSerialSummary
+        let priorSerialTask: Task<PreparedPassage, Error>? = isSerialEpisode ? priorInFlightSerials.last?.task : nil
+
+        // Synchronous reservation plan so the next concurrent slot immediately sees reserved new/due IDs
+        let previewPlan = scheduler.planNextPassage(
             profile: profile,
             blockType: block,
-            passageIndexInSession: passageCounterInSession,
+            passageIndexInSession: passageIndex,
             newItemsRemainingInSession: remainingNew,
             allItems: appState.allSyllabusItems,
             holdoutItems: appState.holdoutItems,
-            records: appState.learnerRecords,
-            priorContextByItem: priorContext,
+            records: projectedRecords,
+            priorContextByItem: [:],
             serialGenre: serial,
-            serialEpisodeNumber: serialProg.episode,
-            storySummarySoFar: serialProg.summary,
-            sessionSentenceCountsByItemId: sessionSentenceCountsByItemId
+            serialEpisodeNumber: serialEpNumber,
+            storySummarySoFar: initialSummary,
+            sessionSentenceCountsByItemId: sessionSentenceCountsByItemId,
+            now: now
         )
 
-        let (passage, _) = try await appState.terraClient.generateVerifiedPassage(
-            plan: plan,
-            verifier: verifier,
-            priorContextByItem: priorContext,
-            priorSessionSentenceCountsByItemId: sessionSentenceCountsByItemId,
-            onProgress: onProgress
-        )
+        let slotId = UUID()
+        let snapshotSentenceCounts = sessionSentenceCountsByItemId
+        let task = Task<PreparedPassage, Error> { [weak self] in
+            guard let self else { throw CancellationError() }
+            do {
+                var effectiveSummary = initialSummary
+                if let dep = priorSerialTask {
+                    if let prev = try? await dep.value {
+                        effectiveSummary = prev.passage.episodeSummaryForNext
+                    }
+                    try Task.checkCancellation()
+                }
 
-        passageCounterInSession += 1
-        try await appState.database.savePassage(passage, learnerId: profile.learnerId)
-        if passage.format == .serialEpisode {
-            try await appState.database.updateSerialProgress(
-                learnerId: profile.learnerId,
-                serialId: serial.id,
-                episode: serialProg.episode + 1,
-                summary: passage.episodeSummaryForNext
-            )
+                let dueIds = projectedRecords.values.filter { $0.meetingsCount > 0 }.map(\.itemId)
+                let priorContext = try await self.appState.database.loadPriorContextContentLemmas(
+                    learnerId: self.profile.learnerId,
+                    itemIds: Array(dueIds.prefix(400))
+                )
+                try Task.checkCancellation()
+
+                let fullPlan = scheduler.planNextPassage(
+                    profile: self.profile,
+                    blockType: block,
+                    passageIndexInSession: passageIndex,
+                    newItemsRemainingInSession: remainingNew,
+                    allItems: self.appState.allSyllabusItems,
+                    holdoutItems: self.appState.holdoutItems,
+                    records: projectedRecords,
+                    priorContextByItem: priorContext,
+                    serialGenre: serial,
+                    serialEpisodeNumber: serialEpNumber,
+                    storySummarySoFar: effectiveSummary,
+                    sessionSentenceCountsByItemId: snapshotSentenceCounts,
+                    now: now
+                )
+                let verifier = ContractVerifier(lemmatizer: self.appState.lemmatizer, parameters: self.profile.parameters)
+                let (passage, _) = try await self.appState.terraClient.generateVerifiedPassage(
+                    plan: fullPlan,
+                    verifier: verifier,
+                    priorContextByItem: priorContext,
+                    priorSessionSentenceCountsByItemId: snapshotSentenceCounts,
+                    onProgress: nil
+                )
+                try Task.checkCancellation()
+
+                // Pre-synthesize Phonon-40m-es audio in background so pressing Next plays immediately
+                var audioClip: SynthesizedAudioClip? = nil
+                if !self.isCancelledSession, await self.appState.phononEngine.isLoaded {
+                    audioClip = try? await self.appState.phononEngine.synthesizePassage(
+                        sentences: passage.sentences.map(\.spanish),
+                        voice: passage.voice,
+                        accent: passage.accent
+                    )
+                }
+
+                self.inFlightPrefetches.removeAll { $0.id == slotId }
+                guard !Task.isCancelled && !self.isCancelledSession else {
+                    throw CancellationError()
+                }
+
+                let prepared = PreparedPassage(
+                    passageIndex: passageIndex,
+                    blockType: block,
+                    passage: passage,
+                    audioClip: audioClip
+                )
+                if !self.readyPrefetches.contains(where: { $0.passageIndex == passageIndex && $0.blockType == block }) {
+                    self.readyPrefetches.append(prepared)
+                    self.readyPrefetches.sort { $0.passageIndex < $1.passageIndex }
+                    self.syncPublishedPrefetchQueue()
+                }
+
+                // Replenish any deferred look-ahead slot now that a concurrency slot freed up
+                if self.currentBlock == block {
+                    self.topUpPrefetchQueue(for: block)
+                } else if self.currentBlock == .output1 && block == .input2 {
+                    self.topUpPrefetchQueue(for: .input2, targetAhead: 2)
+                }
+
+                return prepared
+            } catch {
+                self.inFlightPrefetches.removeAll { $0.id == slotId }
+                throw error
+            }
         }
-        return passage
+
+        let slot = InFlightPrefetch(
+            id: slotId,
+            passageIndex: passageIndex,
+            blockType: block,
+            plannedNewItemIds: previewPlan.newItems.map(\.id),
+            plannedDueItemIds: previewPlan.dueItems.map(\.id),
+            isSerialEpisode: isSerialEpisode,
+            task: task
+        )
+        inFlightPrefetches.append(slot)
+        return slot
     }
 
-    private func presentPassage(_ passage: GeneratedPassage) async {
+    private func presentPassage(
+        _ passage: GeneratedPassage,
+        passageIndex: Int,
+        preSynthesizedAudio: SynthesizedAudioClip? = nil
+    ) async {
+        await stopAudioPlayback()
+        self.passageCounterInSession = max(self.passageCounterInSession, passageIndex + 1)
         self.currentPassage = passage
-        self.currentAudioClip = nil
-        self.passageReadStartTime = Date()
+        self.currentPassageCommitted = false
+        self.currentAudioClip = preSynthesizedAudio
         self.currentWPMOverride = passage.targetWPM
         self.audioFirstTextRevealed = !passage.isAudioFirst
 
@@ -417,6 +626,21 @@ public final class SessionController {
             (appState.learnerRecords[note.grammarItemId]?.meetingsCount ?? 0) == 0
         }
         self.activeGrammarNote = firstTimeGrammar
+        self.passageReadStartTime = Date()
+
+        // Persist passage & serial progress only when actually shown to the learner
+        try? await appState.database.savePassage(passage, learnerId: profile.learnerId)
+        if passage.format == .serialEpisode {
+            let serial = activeSerialGenre()
+            cachedSerialEpisode += 1
+            cachedSerialSummary = passage.episodeSummaryForNext
+            try? await appState.database.updateSerialProgress(
+                learnerId: profile.learnerId,
+                serialId: serial.id,
+                episode: cachedSerialEpisode,
+                summary: cachedSerialSummary
+            )
+        }
 
         try? await appState.database.appendEvidence(EvidenceEvent(
             learnerId: profile.learnerId,
@@ -427,8 +651,30 @@ public final class SessionController {
             payloadJSON: "{\"wordCount\":\(passage.wordCount),\"audioFirst\":\(passage.isAudioFirst),\"voice\":\"\(passage.voice.rawValue)\",\"accent\":\"\(passage.accent.rawValue)\"}"
         ))
 
-        // Synthesize passage audio natively via on-device Gradium Phonon-40m-es!
-        await synthesizeAndOptionallyPlay(passage: passage, autoPlay: firstTimeGrammar == nil)
+        // Start audio synthesis/playback asynchronously so it NEVER blocks passage display,
+        // timer start, Next responsiveness, or look-ahead prefetching!
+        startPassageAudioTask(passage: passage, preSynthesizedClip: preSynthesizedAudio, autoPlay: firstTimeGrammar == nil)
+    }
+
+    private func startPassageAudioTask(
+        passage: GeneratedPassage,
+        preSynthesizedClip: SynthesizedAudioClip?,
+        autoPlay: Bool
+    ) {
+        let targetPassageId = passage.id
+        audioPlaybackTask?.cancel()
+        audioPlaybackTask = Task { [weak self] in
+            guard let self, !Task.isCancelled, !self.isCancelledSession,
+                  self.currentPassage?.id == targetPassageId else { return }
+            if let clip = preSynthesizedClip {
+                self.currentAudioClip = clip
+                if autoPlay {
+                    await self.playCurrentClip(clip)
+                }
+            } else {
+                await self.synthesizeAndOptionallyPlay(passage: passage, autoPlay: autoPlay)
+            }
+        }
     }
 
     public func dismissGrammarNoteAndPlay() async {
@@ -444,15 +690,14 @@ public final class SessionController {
         }
         activeGrammarNote = nil
         passageReadStartTime = Date()
-        if let clip = currentAudioClip {
-            await playCurrentClip(clip)
-        } else if let passage = currentPassage {
-            await synthesizeAndOptionallyPlay(passage: passage, autoPlay: true)
+        if let passage = currentPassage {
+            startPassageAudioTask(passage: passage, preSynthesizedClip: currentAudioClip, autoPlay: true)
         }
     }
 
     private func synthesizeAndOptionallyPlay(passage: GeneratedPassage, autoPlay: Bool) async {
         try? await appState.ensurePhononLoaded()
+        guard !Task.isCancelled, !isCancelledSession, currentPassage?.id == passage.id else { return }
         guard await appState.phononEngine.isLoaded else { return }
         do {
             let clip = try await appState.phononEngine.synthesizePassage(
@@ -460,11 +705,13 @@ public final class SessionController {
                 voice: passage.voice,
                 accent: passage.accent
             )
+            guard !Task.isCancelled, !isCancelledSession, currentPassage?.id == passage.id else { return }
             self.currentAudioClip = clip
             if autoPlay {
                 await playCurrentClip(clip)
             }
         } catch {
+            guard !Task.isCancelled, !isCancelledSession else { return }
             // Keep passage readable even if audio assets are not yet downloaded
             self.errorMessage = "Audio synthesis notice: \(error.localizedDescription)"
         }
@@ -473,15 +720,16 @@ public final class SessionController {
     public func togglePlayPause() async {
         if isPlayingAudio {
             await stopAudioPlayback()
-        } else if let clip = currentAudioClip {
-            await playCurrentClip(clip)
         } else if let passage = currentPassage {
-            await synthesizeAndOptionallyPlay(passage: passage, autoPlay: true)
+            startPassageAudioTask(passage: passage, preSynthesizedClip: currentAudioClip, autoPlay: true)
         }
     }
 
     private func playCurrentClip(_ clip: SynthesizedAudioClip) async {
-        await stopAudioPlayback()
+        await stopPlaybackEngineOnly()
+        guard !Task.isCancelled, !isCancelledSession else { return }
+        playbackGeneration += 1
+        let gen = playbackGeneration
         isPlayingAudio = true
         orbMode = .speaking
 
@@ -505,17 +753,28 @@ public final class SessionController {
             try await appState.audioPlayer.play(clip: clip, targetWPM: currentWPMOverride)
         } catch {}
 
+        if playbackGeneration == gen {
+            playbackHighlightTask?.cancel()
+            isPlayingAudio = false
+            orbMode = .idle
+            highlightedWordIndex = -1
+        }
+    }
+
+    private func stopPlaybackEngineOnly() async {
+        playbackGeneration += 1
         playbackHighlightTask?.cancel()
+        playbackHighlightTask = nil
+        await appState.audioPlayer.stopPlayback()
         isPlayingAudio = false
         orbMode = .idle
         highlightedWordIndex = -1
     }
 
     public func stopAudioPlayback() async {
-        playbackHighlightTask?.cancel()
-        await appState.audioPlayer.stopPlayback()
-        isPlayingAudio = false
-        orbMode = .idle
+        audioPlaybackTask?.cancel()
+        audioPlaybackTask = nil
+        await stopPlaybackEngineOnly()
     }
 
     /// Handles tap-to-gloss on ANY Spanish word in the passage -> displays English gloss, visual cue,
@@ -630,7 +889,9 @@ public final class SessionController {
     /// Commits all half-life updates, Rule 4 fresh contexts, reading-pace Doubt checks, and usable-event
     /// counts after completing a passage, then advances seamlessly to the next passage or block!
     public func completeCurrentPassageAndAdvance() async {
-        guard let passage = currentPassage else { return }
+        guard !isAdvancingPassage, let passage = currentPassage else { return }
+        isAdvancingPassage = true
+        defer { isAdvancingPassage = false }
         await stopAudioPlayback()
 
         let readSeconds = max(5.0, Date().timeIntervalSince(passageReadStartTime))
@@ -723,6 +984,7 @@ public final class SessionController {
             )
         }
 
+        currentPassageCommitted = true
         passagesCompleted += 1
         runningWordsProcessed += passage.wordCount
         recentPassageSummaries.append("\(passage.titleEs): \(passage.episodeSummaryForNext)")
